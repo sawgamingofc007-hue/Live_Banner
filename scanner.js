@@ -27,16 +27,17 @@ const EVENT_CODES = [
 const MAX_CONCURRENT = 150;
 const REQUEST_TIMEOUT_MS = 2500;
 const FOUND_FILE = './found.json';
+const COMPLETED_KEYWORDS_FILE = './completed_keywords.json';
 
-function normalizeUrl(url) {
-  return String(url || '').trim();
+function normalizeStr(val) {
+  return String(val || '').trim();
 }
 
-function loadFoundSet() {
+function loadJsonSet(filePath) {
   try {
-    const raw = JSON.parse(fs.readFileSync(FOUND_FILE, 'utf8'));
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     if (Array.isArray(raw)) {
-      return new Set(raw.map(normalizeUrl).filter(Boolean));
+      return new Set(raw.map(normalizeStr).filter(Boolean));
     }
   } catch {
     // Start fresh if file is missing/invalid
@@ -44,13 +45,21 @@ function loadFoundSet() {
   return new Set();
 }
 
-function saveFoundSet(set) {
-  fs.writeFileSync(FOUND_FILE, JSON.stringify(Array.from(set), null, 2) + '\n');
+function saveJsonSet(filePath, set) {
+  fs.writeFileSync(filePath, JSON.stringify(Array.from(set), null, 2) + '\n');
 }
 
-const keywords = JSON.parse(fs.readFileSync('./keywords.json', 'utf8'));
-const foundSet = loadFoundSet();
+const allKeywords = JSON.parse(fs.readFileSync('./keywords.json', 'utf8'));
+const foundSet = loadJsonSet(FOUND_FILE);
+const completedKeywordsSet = loadJsonSet(COMPLETED_KEYWORDS_FILE);
+
+// Filter out keywords whose banner was already found in a previous run
+const activeKeywords = allKeywords
+  .map(normalizeStr)
+  .filter(kw => kw && !completedKeywordsSet.has(kw));
+
 const newlyFoundUrls = new Set();
+const newlyCompletedKeywords = new Set();
 let newFindsCount = 0;
 
 // Live Telegram state per keyword so 1st link sends immediately and more links edit the SAME message
@@ -221,9 +230,9 @@ async function checkUrl(url) {
   }
 }
 
-function buildInitialTasks() {
+function buildInitialTasks(keywordsList) {
   const tasks = [];
-  for (const kw of keywords) {
+  for (const kw of keywordsList) {
     // 1. SPLASH (highest priority first so best poster appears immediately)
     for (const suf of SUFFIXES) {
       tasks.push({ kw, url: `${SERVER}${SPLASH_PATH}1750x1070_${kw}_${suf}`, grp: 'SPLASH', type: 'SPLASH', pre: 'PRIORITY', fname: `1750x1070_${kw}_${suf}` });
@@ -306,33 +315,25 @@ function buildUnlockedTasks(dc, kw) {
 }
 
 async function runScanner() {
-  const rawQueue = buildInitialTasks();
+  if (activeKeywords.length === 0) {
+    console.log(`All ${allKeywords.length} keywords are already completed (banner found). Nothing to scan.`);
+    return;
+  }
+
+  const rawQueue = buildInitialTasks(activeKeywords);
   const queue = [];
   const seen = new Set();
   const unlockedDates = new Set();
 
   for (const t of rawQueue) {
-    const cleanUrl = normalizeUrl(t.url);
+    const cleanUrl = normalizeStr(t.url);
     if (!foundSet.has(cleanUrl) && !seen.has(cleanUrl)) {
       seen.add(cleanUrl);
       queue.push({ ...t, url: cleanUrl });
     }
-    if (foundSet.has(cleanUrl) && t.matchedDate && t.matchedKeyword) {
-      const lockKey = `${t.matchedDate}_${t.matchedKeyword}`;
-      if (!unlockedDates.has(lockKey)) {
-        unlockedDates.add(lockKey);
-        for (const extra of buildUnlockedTasks(t.matchedDate, t.matchedKeyword)) {
-          const extraUrl = normalizeUrl(extra.url);
-          if (!foundSet.has(extraUrl) && !seen.has(extraUrl)) {
-            seen.add(extraUrl);
-            queue.push({ ...extra, url: extraUrl });
-          }
-        }
-      }
-    }
   }
 
-  console.log(`Fast scanning ${keywords.length} keywords (${queue.length} new URLs, concurrency=${MAX_CONCURRENT})...`);
+  console.log(`Scanning ${activeKeywords.length} active keywords (${completedKeywordsSet.size} completed & skipped, ${queue.length} URLs)...`);
 
   async function worker() {
     while (queue.length > 0) {
@@ -343,6 +344,7 @@ async function runScanner() {
       if (exists && !foundSet.has(task.url) && !newlyFoundUrls.has(task.url)) {
         newlyFoundUrls.add(task.url);
         foundSet.add(task.url);
+        newlyCompletedKeywords.add(task.kw);
         newFindsCount++;
         console.log(`LIVE FOUND: ${task.fname}`);
 
@@ -354,7 +356,7 @@ async function runScanner() {
           if (!unlockedDates.has(lockKey)) {
             unlockedDates.add(lockKey);
             for (const extra of buildUnlockedTasks(task.matchedDate, task.matchedKeyword)) {
-              const extraUrl = normalizeUrl(extra.url);
+              const extraUrl = normalizeStr(extra.url);
               if (!seen.has(extraUrl) && !foundSet.has(extraUrl) && !newlyFoundUrls.has(extraUrl)) {
                 seen.add(extraUrl);
                 queue.unshift({ ...extra, url: extraUrl });
@@ -367,14 +369,17 @@ async function runScanner() {
   }
 
   await Promise.all(Array.from({ length: MAX_CONCURRENT }, worker));
-  // Wait for any final live Telegram edits to finish
   await Promise.all(Array.from(kwUpdateLocks.values()));
 
   if (newFindsCount > 0) {
-    saveFoundSet(foundSet);
-    console.log(`Done! Sent & saved ${newFindsCount} new unique links to found.json`);
+    for (const kw of newlyCompletedKeywords) {
+      completedKeywordsSet.add(kw);
+    }
+    saveJsonSet(FOUND_FILE, foundSet);
+    saveJsonSet(COMPLETED_KEYWORDS_FILE, completedKeywordsSet);
+    console.log(`Done! Found ${newFindsCount} links. Marked ${newlyCompletedKeywords.size} keyword(s) as completed so they won't scan again.`);
   } else {
-    console.log('Scan complete. No new links active.');
+    console.log('Scan complete. No new banners found.');
   }
 }
 
