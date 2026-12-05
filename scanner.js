@@ -23,7 +23,9 @@ const EVENT_CODES = [
   "TT1", "TT2", "OT1", "OT2", "OT3"
 ];
 
-const MAX_CONCURRENT = 60;
+// Fast scanning settings
+const MAX_CONCURRENT = 150;
+const REQUEST_TIMEOUT_MS = 2500;
 const FOUND_FILE = './found.json';
 
 function normalizeUrl(url) {
@@ -37,7 +39,7 @@ function loadFoundSet() {
       return new Set(raw.map(normalizeUrl).filter(Boolean));
     }
   } catch {
-    // If file is missing or invalid, start fresh
+    // Start fresh if file is missing/invalid
   }
   return new Set();
 }
@@ -48,9 +50,12 @@ function saveFoundSet(set) {
 
 const keywords = JSON.parse(fs.readFileSync('./keywords.json', 'utf8'));
 const foundSet = loadFoundSet();
-const newlyFoundByKeyword = new Map();
 const newlyFoundUrls = new Set();
 let newFindsCount = 0;
+
+// Live Telegram state per keyword so 1st link sends immediately and more links edit the SAME message
+const liveMessages = new Map();
+const kwUpdateLocks = new Map();
 
 function escapeHtml(str) {
   return String(str)
@@ -60,52 +65,39 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-function getPosterScore(task) {
-  let score = 40;
-  const t = (task.type || '').toUpperCase();
-  if (t.includes('POSTER')) score = 100;
-  else if (t.includes('SPLASH')) score = 90;
-  else if (t.includes('BG')) score = 80;
-  else if (t.includes('BANNER') || t.includes('1500x750') || t === 'TOP UP') score = 70;
-  else if (t.includes('TAB')) score = 60;
-
-  if (task.grp === 'IND') score += 10;
-  else if (task.grp === 'SG') score += 8;
-  else if (task.grp === 'BD') score += 6;
-  else if (task.grp === 'EU') score += 4;
-  else if (task.grp === 'NA') score += 2;
-
-  if (task.fname.endsWith('en.jpg')) score += 5;
-  else if (task.fname.endsWith('en.png')) score += 4;
-
-  return score;
-}
-
-async function sendGroupedTelegramAlert(kw, tasks) {
-  if (!BOT_TOKEN || !CHAT_ID || tasks.length === 0) return false;
-
-  // Strict per-URL deduplication inside the alert
-  const uniqueMap = new Map();
-  for (const t of tasks) {
-    const cleanUrl = normalizeUrl(t.url);
-    if (!uniqueMap.has(cleanUrl)) {
-      uniqueMap.set(cleanUrl, { ...t, url: cleanUrl });
+async function tgApi(method, payload) {
+  if (!BOT_TOKEN || !CHAT_ID) return null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) return data.result;
+      if (data.error_code === 429 && data.parameters?.retry_after) {
+        await new Promise(r => setTimeout(r, (data.parameters.retry_after + 1) * 1000));
+        continue;
+      }
+      if (String(data.description || '').includes('message is not modified')) {
+        return true;
+      }
+      return null;
+    } catch {
+      await new Promise(r => setTimeout(r, 800));
     }
   }
-  const uniqueTasks = Array.from(uniqueMap.values());
-  if (uniqueTasks.length === 0) return false;
+  return null;
+}
 
-  // Sort so best poster is first, and links are cleanly ordered
-  const sorted = [...uniqueTasks].sort((a, b) => getPosterScore(b) - getPosterScore(a));
-  const mainPoster = sorted[0];
-
-  const header = `🔥 <b>NEW ASSET LIVE: ${escapeHtml(kw)}</b>\n📦 <b>New Links:</b> ${sorted.length}\n\n`;
-  const lines = sorted.map((t, idx) => {
+function buildCaptionAndOverflow(kw, tasks) {
+  const header = `🔥 <b>NEW ASSET LIVE: ${escapeHtml(kw)}</b>\n📦 <b>Links Found:</b> ${tasks.length}\n\n`;
+  const lines = tasks.map((t, idx) => {
     const label = `${escapeHtml(t.type)} • ${escapeHtml(t.grp)} (${escapeHtml(t.pre)})`;
     return `${idx + 1}. <a href="${escapeHtml(t.url)}">${label}</a>\n<code>${escapeHtml(t.fname)}</code>`;
   });
 
-  // Telegram sendPhoto caption max length is 1024 characters
   let caption = header;
   const overflowLines = [];
 
@@ -118,80 +110,107 @@ async function sendGroupedTelegramAlert(kw, tasks) {
     }
   }
 
-  let sentMessageId = null;
+  return { caption: caption.trim(), overflowLines };
+}
 
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendPhoto`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: CHAT_ID,
-        photo: mainPoster.url,
-        caption: caption.trim(),
-        parse_mode: 'HTML'
-      })
-    });
-    const data = await res.json();
-    if (!res.ok || !data.ok) throw new Error(data.description || 'Photo send failed');
-    sentMessageId = data.result?.message_id || null;
-  } catch {
-    // Fallback to single text message with all links (no multiple posters)
-    const fullText = (header + lines.join('\n')).slice(0, 4090);
-    const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: CHAT_ID,
-        text: fullText,
-        parse_mode: 'HTML',
-        disable_web_page_preview: false
-      })
-    });
-    const data = await res.json().catch(() => ({}));
-    return Boolean(res.ok && data.ok);
-  }
+function queueLiveTelegramUpdate(task) {
+  const kw = task.kw;
+  const prevLock = kwUpdateLocks.get(kw) || Promise.resolve();
 
-  // Send remaining links as a reply without link preview (so no extra posters appear)
-  if (overflowLines.length > 0) {
-    let chunk = `🔗 <b>More Links (${escapeHtml(kw)}):</b>\n\n`;
-    for (const line of overflowLines) {
-      if ((chunk + line + '\n').length > 4000) {
-        await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            chat_id: CHAT_ID,
-            text: chunk.trim(),
-            parse_mode: 'HTML',
-            disable_web_page_preview: true,
-            ...(sentMessageId ? { reply_to_message_id: sentMessageId } : {})
-          })
-        });
-        chunk = '';
-      }
-      chunk += line + '\n';
-    }
-    if (chunk.trim()) {
-      await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: CHAT_ID,
-          text: chunk.trim(),
-          parse_mode: 'HTML',
-          disable_web_page_preview: true,
-          ...(sentMessageId ? { reply_to_message_id: sentMessageId } : {})
-        })
+  const nextLock = prevLock.then(async () => {
+    if (!liveMessages.has(kw)) {
+      liveMessages.set(kw, {
+        tasks: [],
+        mainMessageId: null,
+        isPhoto: true,
+        overflowMessageId: null
       });
     }
-  }
 
-  return true;
+    const state = liveMessages.get(kw);
+    if (state.tasks.some(t => t.url === task.url)) return;
+    state.tasks.push(task);
+
+    const { caption, overflowLines } = buildCaptionAndOverflow(kw, state.tasks);
+
+    // 1st link for this keyword -> send immediately with poster
+    if (!state.mainMessageId) {
+      const photoRes = await tgApi('sendPhoto', {
+        chat_id: CHAT_ID,
+        photo: task.url,
+        caption,
+        parse_mode: 'HTML'
+      });
+
+      if (photoRes && photoRes.message_id) {
+        state.mainMessageId = photoRes.message_id;
+        state.isPhoto = true;
+      } else {
+        const textRes = await tgApi('sendMessage', {
+          chat_id: CHAT_ID,
+          text: caption,
+          parse_mode: 'HTML',
+          disable_web_page_preview: false
+        });
+        if (textRes && textRes.message_id) {
+          state.mainMessageId = textRes.message_id;
+          state.isPhoto = false;
+        }
+      }
+      return;
+    }
+
+    // 2nd+ link for the SAME keyword -> edit the SAME message (no multiple posters)
+    if (state.isPhoto) {
+      await tgApi('editMessageCaption', {
+        chat_id: CHAT_ID,
+        message_id: state.mainMessageId,
+        caption,
+        parse_mode: 'HTML'
+      });
+    } else {
+      await tgApi('editMessageText', {
+        chat_id: CHAT_ID,
+        message_id: state.mainMessageId,
+        text: caption,
+        parse_mode: 'HTML',
+        disable_web_page_preview: false
+      });
+    }
+
+    // If links exceed 1024-char photo caption, send/edit 1 reply message without extra poster previews
+    if (overflowLines.length > 0) {
+      const overflowText = (`🔗 <b>More Links (${escapeHtml(kw)}):</b>\n\n` + overflowLines.join('\n')).slice(0, 4090);
+      if (!state.overflowMessageId) {
+        const res = await tgApi('sendMessage', {
+          chat_id: CHAT_ID,
+          text: overflowText,
+          parse_mode: 'HTML',
+          disable_web_page_preview: true,
+          reply_to_message_id: state.mainMessageId
+        });
+        if (res && res.message_id) {
+          state.overflowMessageId = res.message_id;
+        }
+      } else {
+        await tgApi('editMessageText', {
+          chat_id: CHAT_ID,
+          message_id: state.overflowMessageId,
+          text: overflowText,
+          parse_mode: 'HTML',
+          disable_web_page_preview: true
+        });
+      }
+    }
+  });
+
+  kwUpdateLocks.set(kw, nextLock.catch(() => {}));
+  return nextLock;
 }
 
 async function checkUrl(url) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
     const res = await fetch(url, { method: 'HEAD', signal: controller.signal });
     return res.ok;
@@ -205,7 +224,7 @@ async function checkUrl(url) {
 function buildInitialTasks() {
   const tasks = [];
   for (const kw of keywords) {
-    // 1. SPLASH
+    // 1. SPLASH (highest priority first so best poster appears immediately)
     for (const suf of SUFFIXES) {
       tasks.push({ kw, url: `${SERVER}${SPLASH_PATH}1750x1070_${kw}_${suf}`, grp: 'SPLASH', type: 'SPLASH', pre: 'PRIORITY', fname: `1750x1070_${kw}_${suf}` });
       tasks.push({ kw, url: `${SERVER}${CONFIG_PATH}${kw}SG_1400x700_${suf}`, grp: 'SPLASH', type: 'SPLASH', pre: 'SG', fname: `${kw}SG_1400x700_${suf}` });
@@ -292,14 +311,12 @@ async function runScanner() {
   const seen = new Set();
   const unlockedDates = new Set();
 
-  // Pre-filter already found URLs and duplicates before scanning
   for (const t of rawQueue) {
     const cleanUrl = normalizeUrl(t.url);
     if (!foundSet.has(cleanUrl) && !seen.has(cleanUrl)) {
       seen.add(cleanUrl);
       queue.push({ ...t, url: cleanUrl });
     }
-    // Even if a Tab URL was already found in a previous run, unlock its extra assets so newly active posters/BGs get detected
     if (foundSet.has(cleanUrl) && t.matchedDate && t.matchedKeyword) {
       const lockKey = `${t.matchedDate}_${t.matchedKeyword}`;
       if (!unlockedDates.has(lockKey)) {
@@ -315,7 +332,7 @@ async function runScanner() {
     }
   }
 
-  console.log(`Scanning ${keywords.length} keywords (${queue.length} new URLs to check, ${foundSet.size} already saved)...`);
+  console.log(`Fast scanning ${keywords.length} keywords (${queue.length} new URLs, concurrency=${MAX_CONCURRENT})...`);
 
   async function worker() {
     while (queue.length > 0) {
@@ -325,13 +342,12 @@ async function runScanner() {
       const exists = await checkUrl(task.url);
       if (exists && !foundSet.has(task.url) && !newlyFoundUrls.has(task.url)) {
         newlyFoundUrls.add(task.url);
+        foundSet.add(task.url);
         newFindsCount++;
-        console.log(`NEW FOUND: ${task.fname}`);
+        console.log(`LIVE FOUND: ${task.fname}`);
 
-        if (!newlyFoundByKeyword.has(task.kw)) {
-          newlyFoundByKeyword.set(task.kw, []);
-        }
-        newlyFoundByKeyword.get(task.kw).push(task);
+        // Send/update Telegram immediately without blocking the scanner
+        queueLiveTelegramUpdate(task);
 
         if (task.matchedDate && task.matchedKeyword) {
           const lockKey = `${task.matchedDate}_${task.matchedKeyword}`;
@@ -351,18 +367,12 @@ async function runScanner() {
   }
 
   await Promise.all(Array.from({ length: MAX_CONCURRENT }, worker));
+  // Wait for any final live Telegram edits to finish
+  await Promise.all(Array.from(kwUpdateLocks.values()));
 
   if (newFindsCount > 0) {
-    // Send 1 grouped Telegram message per asset, then immediately persist those URLs so they never repeat
-    for (const [kw, tasks] of newlyFoundByKeyword.entries()) {
-      await sendGroupedTelegramAlert(kw, tasks);
-      for (const t of tasks) {
-        foundSet.add(t.url);
-      }
-      saveFoundSet(foundSet);
-    }
-
-    console.log(`Saved ${newFindsCount} new unique links across ${newlyFoundByKeyword.size} keyword(s) to found.json`);
+    saveFoundSet(foundSet);
+    console.log(`Done! Sent & saved ${newFindsCount} new unique links to found.json`);
   } else {
     console.log('Scan complete. No new links active.');
   }
